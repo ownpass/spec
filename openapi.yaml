@@ -1,0 +1,2016 @@
+openapi: 3.1.0
+info:
+  title: OwnPass API
+  version: 1.0.0-draft.1
+  summary: The API of a self-hosted, zero-knowledge OwnPass server.
+  description: |
+    This is the contract between the OwnPass server and its clients (web app, browser extensions, Android app). The
+    cryptography behind it is specified in `docs/crypto-spec.md`, which is normative: every field called a key, an
+    EncString or a KDF configuration here is defined there. The server never sees a master password, a decrypted item
+    or a key that can decrypt one.
+
+    ## Conventions
+
+    * All paths are under `/v1`. All bodies are JSON (`application/json`), errors are
+      [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json` with a machine readable `code`.
+    * Times are RFC 3339 in UTC. IDs are lowercase UUIDs. Binary values are base64url without padding, except where a
+      field says hex.
+    * **EncString** is the encrypted string of crypto-spec section 6: `1.<nonce>.<ciphertext and tag>`. The server
+      stores it as opaque text and only checks its shape.
+    * **Authentication.** A client logs in with `authKey` (crypto-spec 5.3), and gets a short lived access token and a
+      rotating refresh token. Some steps (device activation, a second factor) first return a short lived *pending
+      token* that is only good for finishing that login. OAuth 2.0 is not used: its password grant is gone from OAuth
+      2.1 and there are no third-party clients.
+    * **Concurrency.** Every record has a `revision`, returned as the `ETag`. Writes send it in `If-Match` and fail with
+      412 when it is stale (crypto-spec 7.6).
+    * **Rate limits.** Login, prelogin, recovery, activation and registration are rate limited per address and per
+      account. A limited request gets 429 with `Retry-After`.
+    * Responses that carry keys or tokens are sent with `Cache-Control: no-store`.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: http://localhost:8080
+    description: A local development server
+
+tags:
+  - name: Server
+    description: Public facts about this server.
+  - name: Authentication
+    description: Registration, login, second factor, tokens and recovery.
+  - name: Account
+    description: The signed in account.
+  - name: Devices
+    description: Devices that may log in to an account.
+  - name: Records
+    description: Encrypted items and sync.
+  - name: Sharing
+    description: Sharing a record with other accounts.
+  - name: Item types
+    description: Item type definitions, shared by every account on the server.
+  - name: Directory
+    description: Finding people to share with.
+  - name: Administration
+    description: Accounts, invitations and clients. Administrators only.
+
+security:
+  - accessToken: []
+
+paths:
+  /v1/health:
+    get:
+      tags: [Server]
+      operationId: getHealth
+      summary: Liveness check
+      security: []
+      responses:
+        '200':
+          description: The server is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/server:
+    get:
+      tags: [Server]
+      operationId: getServer
+      summary: Facts about this server
+      description: |
+        Lets a client discover what it is talking to before login. `setupRequired` is true until the first account
+        exists, and that account becomes an administrator (see `registerAccount`).
+      security: []
+      responses:
+        '200':
+          description: Server information.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerInfo'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/auth/invitation:
+    get:
+      tags: [Authentication]
+      operationId: getInvitationByToken
+      summary: Look up an invitation before registering
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/Token'
+      responses:
+        '200':
+          description: The invitation is valid.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, email, role]
+                properties:
+                  name: { type: string }
+                  email: { type: string, format: email }
+                  role: { $ref: '#/components/schemas/Role' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/auth/register:
+    post:
+      tags: [Authentication]
+      operationId: registerAccount
+      summary: Create an account
+      description: |
+        The client performs steps 1 to 9 of crypto-spec 5.2 and sends the results. With an `invitationToken` the account
+        takes the name, email and role of the invitation. Without one, registration only works while `setupRequired` is
+        true, and the account becomes an administrator.
+
+        The server validates every field's shape and the KDF ranges (crypto-spec 5.1). It stores the hash of `authKey`
+        and of `recoveryAuthKey`, never the values.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: The account was created. The client logs in next.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/auth/prelogin:
+    get:
+      tags: [Authentication]
+      operationId: prelogin
+      summary: Get the KDF configuration for an email address
+      description: |
+        Returns the configuration a client needs to derive `authKey`. An unknown email gets the default configuration
+        with a deterministic fake salt, in the same shape and time (crypto-spec 5.3). Clients MUST validate the answer
+        (crypto-spec 5.1) before deriving.
+      security: []
+      parameters:
+        - name: email
+          in: query
+          required: true
+          schema: { type: string, format: email }
+      responses:
+        '200':
+          description: The KDF configuration.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kdf]
+                properties:
+                  kdf: { $ref: '#/components/schemas/KdfConfig' }
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/auth/login:
+    post:
+      tags: [Authentication]
+      operationId: login
+      summary: Log in with the authentication key
+      description: |
+        The checks run in this order, and the first one that is not satisfied decides the answer:
+
+        1. `authKey` must verify, else 401 `invalid_credentials`. A deactivated account gets 403 `account_inactive`
+           and a disabled client 403 `client_disabled`.
+        2. The device: the request must carry the `deviceToken` of an *active* device of this account. Otherwise the
+           answer is `device_required`.
+        3. The second factor, when the account has one: `mfa_required`.
+
+        An unfinished login returns a pending token instead of a session. No keys or records are released before the
+        login is `authenticated`, so a stolen password alone does not give a ciphertext to attack.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/LoginResult'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/auth/mfa:
+    post:
+      tags: [Authentication]
+      operationId: verifySecondFactor
+      summary: Finish a login with a one-time code
+      description: Takes the pending token of a login that returned `mfa_required`. A TOTP code or an unused backup code.
+      security:
+        - pendingToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  description: A six digit TOTP code, or a backup code.
+                  minLength: 6
+                  maxLength: 32
+      responses:
+        '200':
+          $ref: '#/components/responses/LoginResult'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/auth/refresh:
+    post:
+      tags: [Authentication]
+      operationId: refreshSession
+      summary: Exchange a refresh token for a new session
+      description: |
+        Refresh tokens rotate: each use returns a new one and invalidates the old one. Using an old token again revokes
+        the whole session family, because it means the token was copied.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { $ref: '#/components/schemas/Token' }
+      responses:
+        '200':
+          description: A new session.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+
+  /v1/auth/logout:
+    post:
+      tags: [Authentication]
+      operationId: logout
+      summary: End the current session
+      responses:
+        '204':
+          description: The session and its refresh token are revoked.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/auth/recovery:
+    post:
+      tags: [Authentication]
+      operationId: startRecovery
+      summary: Prove possession of the recovery key
+      description: |
+        Step one of recovery (crypto-spec 5.6). The client sends `recoveryAuthKey`. When it verifies, the server returns
+        `recoveryProtectedVaultKey`, which the client unwraps with the recovery key. A wrong proof and an unknown email
+        answer identically.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, recoveryAuthKey]
+              properties:
+                email: { type: string, format: email }
+                recoveryAuthKey: { $ref: '#/components/schemas/Key32' }
+      responses:
+        '200':
+          description: The proof verified.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accountId, recoveryProtectedVaultKey]
+                properties:
+                  accountId: { $ref: '#/components/schemas/Uuid' }
+                  recoveryProtectedVaultKey: { $ref: '#/components/schemas/EncString' }
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/auth/recovery/reset:
+    post:
+      tags: [Authentication]
+      operationId: resetPasswordWithRecovery
+      summary: Set a new password with the recovery key
+      description: |
+        Step two of recovery. It replaces the password credentials like `changePassword`, with `recoveryAuthKey` as the
+        proof instead of the old `authKey`. All sessions of the account are revoked and the account owner is told by
+        email. A second factor, when enabled, is still required through `mfaCode`. Device activation is not skipped.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, recoveryAuthKey, kdf, authKey, protectedVaultKey]
+              properties:
+                email: { type: string, format: email }
+                recoveryAuthKey: { $ref: '#/components/schemas/Key32' }
+                mfaCode: { type: string, minLength: 6, maxLength: 32 }
+                kdf: { $ref: '#/components/schemas/KdfConfig' }
+                authKey: { $ref: '#/components/schemas/Key32' }
+                protectedVaultKey: { $ref: '#/components/schemas/EncString' }
+      responses:
+        '204':
+          description: The password was reset.
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/account:
+    get:
+      tags: [Account]
+      operationId: getAccount
+      summary: The signed in account
+      responses:
+        '200':
+          description: The account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [Account]
+      operationId: updateAccount
+      summary: Change the name or email address
+      description: The email address is the login name. Changing it does not change any key or salt.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: The updated account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/account/keys:
+    get:
+      tags: [Account]
+      operationId: getAccountKeys
+      summary: The wrapped keys, to unlock again after an auto-lock
+      description: Everything a client needs to unlock locally with the password. Only for a full session.
+      responses:
+        '200':
+          description: The key material of the account.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountKeys'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/account/password:
+    put:
+      tags: [Account]
+      operationId: changePassword
+      summary: Change the master password
+      description: |
+        Crypto-spec 5.5. The proof is the old `authKey`. The server replaces `kdf`, the `authKey` hash and
+        `protectedVaultKey` atomically and revokes every other session. No record changes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentAuthKey, kdf, authKey, protectedVaultKey]
+              properties:
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
+                kdf: { $ref: '#/components/schemas/KdfConfig' }
+                authKey: { $ref: '#/components/schemas/Key32' }
+                protectedVaultKey: { $ref: '#/components/schemas/EncString' }
+      responses:
+        '204':
+          description: The password was changed.
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+
+  /v1/account/recovery-key:
+    put:
+      tags: [Account]
+      operationId: replaceRecoveryKey
+      summary: Replace the recovery key
+      description: |
+        Crypto-spec 5.6. The previous recovery key stops working immediately. The proof is the current `authKey`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentAuthKey, recoveryAuthKey, recoveryProtectedVaultKey]
+              properties:
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
+                recoveryAuthKey: { $ref: '#/components/schemas/Key32' }
+                recoveryProtectedVaultKey: { $ref: '#/components/schemas/EncString' }
+      responses:
+        '204':
+          description: The recovery key was replaced.
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+
+  /v1/account/rotate-keys:
+    post:
+      tags: [Account]
+      operationId: rotateKeys
+      summary: Rotate the vault key
+      description: |
+        Crypto-spec section 9, in one atomic request. For every record the account owns it carries the new `key` and,
+        for a full rotation, a new `data` and new share keys. It is applied completely or not at all. If any record's
+        `revision` differs from `expectedRevision`, nothing changes and the answer is 409 `revision_conflict` with the
+        ids that changed, so the client can repeat.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentAuthKey, protectedVaultKey, recoveryProtectedVaultKey, encryptedPrivateKey, records]
+              properties:
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
+                protectedVaultKey: { $ref: '#/components/schemas/EncString' }
+                recoveryProtectedVaultKey: { $ref: '#/components/schemas/EncString' }
+                encryptedPrivateKey: { $ref: '#/components/schemas/EncString' }
+                records:
+                  type: array
+                  maxItems: 100000
+                  items:
+                    $ref: '#/components/schemas/RotatedRecord'
+      responses:
+        '204':
+          description: The keys were rotated and other sessions revoked.
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '409':
+          $ref: '#/components/responses/RevisionConflict'
+
+  /v1/account/mfa/totp:
+    post:
+      tags: [Account]
+      operationId: beginTotp
+      summary: Start setting up a second login factor
+      description: |
+        Creates a pending TOTP secret. This protects *login* only. It is stored on the server so the server can check
+        codes, and it has nothing to do with the vault or with one-time-code items.
+      responses:
+        '200':
+          description: The secret to show as a QR code or key.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secret, otpauthUri]
+                properties:
+                  secret: { type: string, description: Base32 secret. }
+                  otpauthUri: { type: string, format: uri }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    put:
+      tags: [Account]
+      operationId: confirmTotp
+      summary: Turn on the second factor
+      description: Confirms the pending secret with a code and returns single-use backup codes, shown once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '200':
+          description: The factor is on.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backupCodes]
+                properties:
+                  backupCodes:
+                    type: array
+                    items: { type: string }
+                    minItems: 8
+                    maxItems: 16
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Account]
+      operationId: disableTotp
+      summary: Turn off the second factor
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentAuthKey]
+              properties:
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
+      responses:
+        '204':
+          description: The factor is off.
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+
+  /v1/devices:
+    get:
+      tags: [Devices]
+      operationId: listDevices
+      summary: Devices of the signed in account
+      responses:
+        '200':
+          description: The devices.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Device'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Devices]
+      operationId: registerDevice
+      summary: Register a device
+      description: |
+        Used while logging in (with a `device_required` pending token) or from a full session. The server emails an
+        activation code to the account's address. The response carries the `deviceToken` **once**. The client stores it
+        and sends it on every login. Only its hash is kept on the server.
+      security:
+        - accessToken: []
+        - pendingToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                description: { type: string, maxLength: 255 }
+      responses:
+        '201':
+          description: The device exists and a code was sent.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device, deviceToken]
+                properties:
+                  device: { $ref: '#/components/schemas/Device' }
+                  deviceToken: { $ref: '#/components/schemas/Token' }
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/devices/{deviceId}:
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    delete:
+      tags: [Devices]
+      operationId: forgetDevice
+      summary: Forget a device
+      description: Its sessions end at once, and it needs a new activation by email before it can log in again.
+      responses:
+        '204':
+          description: The device was forgotten.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/devices/{deviceId}/activate:
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+    post:
+      tags: [Devices]
+      operationId: activateDevice
+      summary: Activate a device with the emailed code
+      description: |
+        With a pending token, this finishes the login and returns the next `LoginResult` (which may still be
+        `mfa_required`). With an access token it activates another device of the account and returns 204.
+      security:
+        - accessToken: []
+        - pendingToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, minLength: 4, maxLength: 32 }
+      responses:
+        '200':
+          $ref: '#/components/responses/LoginResult'
+        '204':
+          description: The device was activated.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/devices/{deviceId}/code:
+    post:
+      tags: [Devices]
+      operationId: resendActivationCode
+      summary: Send a new activation code
+      security:
+        - accessToken: []
+        - pendingToken: []
+      responses:
+        '204':
+          description: A new code was emailed. The old one no longer works.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    parameters:
+      - $ref: '#/components/parameters/DeviceId'
+
+  /v1/directory:
+    get:
+      tags: [Directory]
+      operationId: searchDirectory
+      summary: Find active accounts to share with
+      description: |
+        Returns the sharing identity of active accounts. The client computes the fingerprint from `publicKey`
+        (crypto-spec 7.8.1) and checks it against its pin (7.8.6). The server does not compute or vouch for it.
+      parameters:
+        - name: query
+          in: query
+          schema: { type: string, maxLength: 100 }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of accounts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DirectoryEntry'
+                  nextCursor:
+                    $ref: '#/components/schemas/NextCursor'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/records:
+    get:
+      tags: [Records]
+      operationId: listRecords
+      summary: Sync records
+      description: |
+        Returns the records the account owns and the records shared with it. Without `since` it is a full list without
+        tombstones. With `since` it returns everything changed after that cursor, including tombstones, so that a client
+        can stay up to date (crypto-spec 7.4). Keep paging while `hasMore` is true, then store `cursor`.
+
+        A cursor older than the tombstone retention is refused with 410 `cursor_expired`, and the client does a full
+        resync. A shared record carries the viewer's share `key` and the owner's public key (`keyType` is `share`).
+      parameters:
+        - name: since
+          in: query
+          schema:
+            $ref: '#/components/schemas/SyncCursor'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+      responses:
+        '200':
+          description: A page of changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '410':
+          $ref: '#/components/responses/CursorExpired'
+    post:
+      tags: [Records]
+      operationId: createRecord
+      summary: Create a record
+      description: The client chooses `id` (UUIDv7). An id that exists is a conflict.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordCreate'
+      responses:
+        '201':
+          description: The record was created.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+
+  /v1/records/{recordId}:
+    parameters:
+      - $ref: '#/components/parameters/RecordId'
+    get:
+      tags: [Records]
+      operationId: getRecord
+      summary: Get one record
+      responses:
+        '200':
+          description: The record, as seen by the caller.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Records]
+      operationId: updateRecord
+      summary: Replace the data of a record
+      description: |
+        Needs `If-Match` with the revision the edit is based on. The owner may send `key` and `data`. A recipient with
+        `edit` access sends `data` only: the `itemKey` stays the same (crypto-spec 7.2). A `view` recipient gets 403.
+        A stale revision gets 412, and the client then resolves it by keeping both versions (7.6).
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordUpdate'
+      responses:
+        '200':
+          description: The updated record.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+    delete:
+      tags: [Records]
+      operationId: deleteRecord
+      summary: Delete a record
+      description: |
+        Owner only. The server clears `key` and `data`, removes all shares and keeps a tombstone (crypto-spec 7.4).
+        A recipient removes a shared record from their own list with `leaveShare`.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '204':
+          description: The record is now a tombstone.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+
+  /v1/records/{recordId}/shares:
+    parameters:
+      - $ref: '#/components/parameters/RecordId'
+    get:
+      tags: [Sharing]
+      operationId: listShares
+      summary: Who a record is shared with
+      description: Owner only.
+      responses:
+        '200':
+          description: The shares.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Share'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Sharing]
+      operationId: createShare
+      summary: Share a record with an account
+      description: |
+        Owner only. The client builds `key` as in crypto-spec 7.8.2. The server checks only its shape and that the
+        recipient is an active account that is not the owner. It cannot check the key, which is ciphertext to it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShareCreate'
+      responses:
+        '201':
+          description: The record is shared.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Share'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/records/{recordId}/shares/{accountId}:
+    parameters:
+      - $ref: '#/components/parameters/RecordId'
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Uuid'
+    patch:
+      tags: [Sharing]
+      operationId: updateShareAccess
+      summary: Change the access of a recipient
+      description: Owner only. This changes `view` and `edit` and nothing cryptographic, so no key moves.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [access]
+              additionalProperties: false
+              properties:
+                access: { $ref: '#/components/schemas/ShareAccess' }
+      responses:
+        '200':
+          description: The share.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Share'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Sharing]
+      operationId: leaveShare
+      summary: Leave a shared record
+      description: |
+        Only the recipient may call this, for their own share (`accountId` is the caller). The owner revokes with
+        `rotateRecord`, because removing a share without a new `itemKey` would leave the recipient able to read later
+        edits (crypto-spec 7.8.5).
+      responses:
+        '204':
+          description: The share is gone.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/records/{recordId}/rotate:
+    post:
+      tags: [Sharing]
+      operationId: rotateRecord
+      summary: Rotate the item key and revoke recipients
+      description: |
+        Owner only, atomic (crypto-spec 7.8.5). The client generates a new `itemKey`, re-encrypts `data`, and sends the
+        new owner `key` with a share `key` for **every recipient that stays**. The server replaces the record's
+        `key`, `data` and shares in one step and deletes every share that is not listed. It requires `If-Match`.
+      parameters:
+        - $ref: '#/components/parameters/RecordId'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordRotate'
+      responses:
+        '200':
+          description: The rotated record.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
+
+  /v1/item-types:
+    get:
+      tags: [Item types]
+      operationId: listItemTypes
+      summary: Item type definitions of this server
+      description: |
+        Not secret and not encrypted (crypto-spec 7.7). Built-in types ship inside the clients. These add to them. A client
+        validates every definition strictly and drops one that does not validate.
+      responses:
+        '200':
+          description: The definitions.
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ItemType'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Item types]
+      operationId: createItemType
+      summary: Add an item type
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ItemType'
+      responses:
+        '201':
+          description: The type was added.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ItemType'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/item-types/{typeId}:
+    parameters:
+      - name: typeId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ItemTypeId'
+    put:
+      tags: [Item types]
+      operationId: replaceItemType
+      summary: Replace an item type
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ItemType'
+      responses:
+        '200':
+          description: The type was replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ItemType'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Item types]
+      operationId: deleteItemType
+      summary: Remove an item type
+      description: |
+        Items that use it are not touched (the server cannot see which do). Clients show them with a generic layout
+        until the type returns.
+      x-required-role: admin
+      responses:
+        '204':
+          description: The type was removed.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/accounts:
+    get:
+      tags: [Administration]
+      operationId: listAccounts
+      summary: Accounts and pending invitations
+      description: "Administrators only. Pending invitations are listed with `status: invited` and the invitation's id."
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of accounts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AccountSummary'
+                  nextCursor:
+                    $ref: '#/components/schemas/NextCursor'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/accounts/{accountId}:
+    parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Uuid'
+    patch:
+      tags: [Administration]
+      operationId: updateAccountRole
+      summary: Change the role of an account
+      description: The last active administrator cannot be demoted or deactivated.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              additionalProperties: false
+              properties:
+                role: { $ref: '#/components/schemas/Role' }
+      responses:
+        '200':
+          description: The account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/accounts/{accountId}/deactivate:
+    post:
+      tags: [Administration]
+      operationId: deactivateAccount
+      summary: Deactivate an account
+      description: |
+        Its sessions end and it cannot log in. Its data stays, ciphertext as before, and an administrator cannot read it.
+        Shares it gave or received stay but nobody can reach them until it is activated again.
+      x-required-role: admin
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Uuid'
+      responses:
+        '204':
+          description: The account is deactivated.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/accounts/{accountId}/activate:
+    post:
+      tags: [Administration]
+      operationId: activateAccount
+      summary: Activate a deactivated account
+      x-required-role: admin
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Uuid'
+      responses:
+        '204':
+          description: The account is active.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/invitations:
+    post:
+      tags: [Administration]
+      operationId: createInvitation
+      summary: Invite someone
+      description: Emails a link with a single-use token. The invited person registers with it (`registerAccount`).
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, role]
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                email: { type: string, format: email }
+                role: { $ref: '#/components/schemas/Role' }
+      responses:
+        '201':
+          description: The invitation was sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountSummary'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/invitations/{invitationId}:
+    parameters:
+      - name: invitationId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Uuid'
+    delete:
+      tags: [Administration]
+      operationId: cancelInvitation
+      summary: Cancel an invitation
+      x-required-role: admin
+      responses:
+        '204':
+          description: The invitation can no longer be used.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/invitations/{invitationId}/resend:
+    post:
+      tags: [Administration]
+      operationId: resendInvitation
+      summary: Send an invitation again
+      description: Issues a new token. The old one stops working.
+      x-required-role: admin
+      parameters:
+        - name: invitationId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/Uuid'
+      responses:
+        '204':
+          description: The invitation was sent again.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/clients:
+    get:
+      tags: [Administration]
+      operationId: listClients
+      summary: Apps and extensions that may log in
+      x-required-role: admin
+      responses:
+        '200':
+          description: The registered clients.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Client'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/clients/{clientId}:
+    patch:
+      tags: [Administration]
+      operationId: updateClient
+      summary: Allow or block a client
+      description: A blocked client cannot start a login, and its sessions end.
+      x-required-role: admin
+      parameters:
+        - name: clientId
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ClientId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              additionalProperties: false
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: The client.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Client'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    accessToken:
+      type: http
+      scheme: bearer
+      description: |
+        The access token of a full session. It lives 15 minutes. An opaque random string, not a JWT, so the server
+        can revoke it at once.
+    pendingToken:
+      type: http
+      scheme: bearer
+      description: |
+        Returned by an unfinished login (`device_required`, `mfa_required`). Valid for 10 minutes, and only for the
+        endpoints that list it. It opens no records and no keys.
+
+  parameters:
+    RecordId:
+      name: recordId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    DeviceId:
+      name: deviceId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: The `ETag` (the revision, in quotes) the change is based on.
+      schema:
+        type: string
+        pattern: '^"[0-9]+"$'
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        $ref: '#/components/schemas/NextCursor'
+
+  headers:
+    ETag:
+      description: The revision of the record, in quotes.
+      schema:
+        type: string
+        pattern: '^"[0-9]+"$'
+
+  responses:
+    LoginResult:
+      description: The result of a login step.
+      headers:
+        Cache-Control:
+          schema: { type: string, const: no-store }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LoginResult'
+    ValidationFailed:
+      description: |
+        The request is malformed or a value is out of range. `errors` lists each field. For a KDF configuration outside
+        the ranges of crypto-spec 5.1 the code is `kdf_out_of_range`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InvalidCredentials:
+      description: |
+        The proof or code is wrong, or the token is not valid. The body never says which part was wrong.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: The access token is missing, expired or revoked.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: |
+        Not allowed: the role or access level is too low, the account is inactive, the client is disabled, or
+        registration is closed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: |
+        There is no such resource, or the caller may not know it exists. Records of other accounts are always not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: The resource already exists, or the state does not allow this.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    RevisionConflict:
+      description: |
+        One or more records changed since the revisions the client used. Nothing was applied. `conflictingIds` names them.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Problem'
+              - type: object
+                properties:
+                  conflictingIds:
+                    type: array
+                    items: { $ref: '#/components/schemas/Uuid' }
+    PreconditionFailed:
+      description: The `If-Match` revision is not the current one (`revision_conflict`). Fetch the record and resolve.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PreconditionRequired:
+      description: The request has no `If-Match` header.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    TooLarge:
+      description: A key or data value is larger than the server allows.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    CursorExpired:
+      description: The cursor is older than the tombstone retention. Do a full sync without `since`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    RateLimited:
+      description: Too many requests.
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: A lowercase UUID. Clients create account and record ids as UUIDv7.
+    Token:
+      type: string
+      minLength: 32
+      maxLength: 256
+      description: An opaque random token.
+    Key32:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{43}$'
+      description: 32 bytes, base64url without padding.
+    EncString:
+      type: string
+      maxLength: 131072
+      pattern: '^1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22,}$'
+      description: |
+        An encrypted string, crypto-spec 6.1: suite `1`, a 12 byte nonce and the ciphertext with its tag. Anything other
+        than suite `1` is refused.
+    SyncCursor:
+      type: string
+      maxLength: 128
+      description: An opaque position in the change feed, from a previous response.
+    NextCursor:
+      type: [string, 'null']
+      maxLength: 128
+      description: An opaque cursor for the next page, or null at the end.
+    ClientId:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9-]{1,31}$'
+      description: The id of a client application, such as `control-panel` or `chrome-extension`.
+    ItemTypeId:
+      type: string
+      pattern: '^[a-z][a-z0-9-]{0,31}$'
+    Role:
+      type: string
+      enum: [user, admin]
+    AccountStatus:
+      type: string
+      enum: [active, invited, inactive]
+    ShareAccess:
+      type: string
+      enum: [view, edit]
+    KeyType:
+      type: string
+      enum: [vault, share]
+      description: |
+        How `key` is wrapped for the caller: `vault` (the caller owns the record, wrapped with the vault key) or `share`
+        (wrapped for the caller by the owner, crypto-spec 7.8).
+
+    KdfConfig:
+      type: object
+      description: The password hashing configuration. Crypto-spec 5.1 defines every range, and clients enforce them.
+      required: [version, algorithm, memoryKiB, iterations, parallelism, salt]
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          const: 1
+        algorithm:
+          type: string
+          const: argon2id
+        memoryKiB:
+          type: integer
+          minimum: 19456
+          maximum: 262144
+        iterations:
+          type: integer
+          minimum: 2
+          maximum: 10
+        parallelism:
+          type: integer
+          const: 1
+        salt:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: 16 bytes in lowercase hex.
+
+    ServerInfo:
+      type: object
+      required: [name, version, apiVersion, setupRequired, registration, cryptoSuite, limits]
+      properties:
+        name: { type: string }
+        version: { type: string, description: The server software version. }
+        apiVersion: { type: integer, const: 1 }
+        setupRequired:
+          type: boolean
+          description: True until the first account exists.
+        registration:
+          type: string
+          enum: [invitation]
+          description: Accounts are only created by invitation (or as the first account during setup).
+        cryptoSuite:
+          type: integer
+          const: 1
+          description: The EncString suite this server accepts.
+        limits:
+          type: object
+          required: [maxKeyLength, maxDataLength, tombstoneRetentionDays]
+          properties:
+            maxKeyLength: { type: integer }
+            maxDataLength: { type: integer }
+            tombstoneRetentionDays: { type: integer }
+
+    RegisterRequest:
+      type: object
+      required: [accountId, email, name, kdf, authKey, protectedVaultKey, publicKey, encryptedPrivateKey, recoveryAuthKey, recoveryProtectedVaultKey]
+      additionalProperties: false
+      properties:
+        invitationToken:
+          $ref: '#/components/schemas/Token'
+        accountId: { $ref: '#/components/schemas/Uuid' }
+        email: { type: string, format: email }
+        name: { type: string, minLength: 1, maxLength: 100 }
+        kdf: { $ref: '#/components/schemas/KdfConfig' }
+        authKey: { $ref: '#/components/schemas/Key32' }
+        protectedVaultKey: { $ref: '#/components/schemas/EncString' }
+        publicKey: { $ref: '#/components/schemas/Key32' }
+        encryptedPrivateKey: { $ref: '#/components/schemas/EncString' }
+        recoveryAuthKey: { $ref: '#/components/schemas/Key32' }
+        recoveryProtectedVaultKey: { $ref: '#/components/schemas/EncString' }
+
+    LoginRequest:
+      type: object
+      required: [email, authKey, client]
+      additionalProperties: false
+      properties:
+        email: { type: string, format: email }
+        authKey: { $ref: '#/components/schemas/Key32' }
+        client: { $ref: '#/components/schemas/ClientId' }
+        deviceToken:
+          $ref: '#/components/schemas/Token'
+
+    Session:
+      type: object
+      required: [accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt]
+      properties:
+        accessToken: { $ref: '#/components/schemas/Token' }
+        accessTokenExpiresAt: { type: string, format: date-time }
+        refreshToken: { $ref: '#/components/schemas/Token' }
+        refreshTokenExpiresAt: { type: string, format: date-time }
+
+    LoginResult:
+      oneOf:
+        - $ref: '#/components/schemas/Authenticated'
+        - $ref: '#/components/schemas/StepRequired'
+      discriminator:
+        propertyName: status
+        mapping:
+          authenticated: '#/components/schemas/Authenticated'
+          device_required: '#/components/schemas/StepRequired'
+          mfa_required: '#/components/schemas/StepRequired'
+
+    Authenticated:
+      type: object
+      required: [status, session, account, keys]
+      properties:
+        status:
+          type: string
+          const: authenticated
+        session: { $ref: '#/components/schemas/Session' }
+        account: { $ref: '#/components/schemas/Account' }
+        keys: { $ref: '#/components/schemas/AccountKeys' }
+
+    StepRequired:
+      type: object
+      required: [status, pendingToken, pendingTokenExpiresAt]
+      properties:
+        status:
+          type: string
+          enum: [device_required, mfa_required]
+        pendingToken: { $ref: '#/components/schemas/Token' }
+        pendingTokenExpiresAt: { type: string, format: date-time }
+
+    AccountKeys:
+      type: object
+      description: The wrapped key material of the account, and its public identity.
+      required: [accountId, kdf, protectedVaultKey, publicKey, encryptedPrivateKey]
+      properties:
+        accountId: { $ref: '#/components/schemas/Uuid' }
+        kdf: { $ref: '#/components/schemas/KdfConfig' }
+        protectedVaultKey: { $ref: '#/components/schemas/EncString' }
+        publicKey: { $ref: '#/components/schemas/Key32' }
+        encryptedPrivateKey: { $ref: '#/components/schemas/EncString' }
+
+    Account:
+      type: object
+      required: [id, name, email, role, status, mfaEnabled, publicKey, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { $ref: '#/components/schemas/Role' }
+        status: { $ref: '#/components/schemas/AccountStatus' }
+        mfaEnabled: { type: boolean }
+        publicKey: { $ref: '#/components/schemas/Key32' }
+        createdAt: { type: string, format: date-time }
+
+    AccountSummary:
+      type: object
+      description: |
+        A line of the accounts list. For `status: invited` the `id` is the id of the invitation, not of an account.
+      required: [id, name, email, role, status]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        name: { type: string }
+        email: { type: string, format: email }
+        role: { $ref: '#/components/schemas/Role' }
+        status: { $ref: '#/components/schemas/AccountStatus' }
+        invitedAt: { type: string, format: date-time }
+        lastLoginAt: { type: [string, 'null'], format: date-time }
+
+    DirectoryEntry:
+      type: object
+      required: [id, name, email, publicKey]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        name: { type: string }
+        email: { type: string, format: email }
+        publicKey: { $ref: '#/components/schemas/Key32' }
+
+    Device:
+      type: object
+      required: [id, name, clientId, active, current, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        name: { type: string }
+        description: { type: string }
+        clientId: { $ref: '#/components/schemas/ClientId' }
+        remoteAddress: { type: string }
+        userAgent: { type: string }
+        active: { type: boolean }
+        current: { type: boolean, description: True for the device of this session. }
+        createdAt: { type: string, format: date-time }
+        lastSeenAt: { type: [string, 'null'], format: date-time }
+
+    Client:
+      type: object
+      required: [id, name, enabled]
+      properties:
+        id: { $ref: '#/components/schemas/ClientId' }
+        name: { type: string }
+        enabled: { type: boolean }
+
+    Record:
+      type: object
+      description: |
+        A record as the caller sees it. The server stores `key` and `data` as opaque text. See crypto-spec 7.1.
+        A tombstone has `deletedAt` set and `key` and `data` null.
+      required: [id, ownerId, revision, access, keyType, key, data, createdAt, updatedAt, deletedAt]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        ownerId: { $ref: '#/components/schemas/Uuid' }
+        revision: { type: integer, minimum: 1 }
+        access:
+          type: string
+          enum: [owner, edit, view]
+          description: What the caller may do. Enforced by the server (crypto-spec 7.8.4).
+        keyType: { $ref: '#/components/schemas/KeyType' }
+        key:
+          oneOf:
+            - $ref: '#/components/schemas/EncString'
+            - type: 'null'
+        data:
+          oneOf:
+            - $ref: '#/components/schemas/EncString'
+            - type: 'null'
+        ownerPublicKey:
+          $ref: '#/components/schemas/Key32'
+          description: Present when `keyType` is `share`, so the recipient can unwrap and pin it (crypto-spec 7.8.3).
+        shares:
+          type: array
+          description: Present for the owner only.
+          items:
+            $ref: '#/components/schemas/Share'
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        deletedAt: { type: [string, 'null'], format: date-time }
+
+    RecordPage:
+      type: object
+      required: [records, cursor, hasMore]
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+        cursor:
+          $ref: '#/components/schemas/SyncCursor'
+        hasMore: { type: boolean }
+
+    RecordCreate:
+      type: object
+      required: [id, key, data]
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        key: { $ref: '#/components/schemas/EncString' }
+        data: { $ref: '#/components/schemas/EncString' }
+
+    RecordUpdate:
+      type: object
+      required: [data]
+      additionalProperties: false
+      properties:
+        key:
+          $ref: '#/components/schemas/EncString'
+          description: Owner only, and only when the owner changes the key. Never sent by a recipient.
+        data: { $ref: '#/components/schemas/EncString' }
+
+    RecordRotate:
+      type: object
+      required: [key, data, shares]
+      additionalProperties: false
+      properties:
+        key: { $ref: '#/components/schemas/EncString' }
+        data: { $ref: '#/components/schemas/EncString' }
+        shares:
+          type: array
+          description: Every recipient that stays, with a share key made with the new `itemKey`. An empty list revokes everyone.
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/ShareCreate'
+
+    RotatedRecord:
+      type: object
+      description: One record in a vault key rotation (crypto-spec section 9).
+      required: [id, expectedRevision, key]
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        expectedRevision: { type: integer, minimum: 1 }
+        key: { $ref: '#/components/schemas/EncString' }
+        data:
+          $ref: '#/components/schemas/EncString'
+          description: Only for a full rotation, which also changes the `itemKey`.
+        shares:
+          type: array
+          description: "Only for a full rotation of a shared record: new share keys for every recipient."
+          items:
+            $ref: '#/components/schemas/ShareCreate'
+
+    Share:
+      type: object
+      required: [recipientId, access, createdAt]
+      properties:
+        recipientId: { $ref: '#/components/schemas/Uuid' }
+        access: { $ref: '#/components/schemas/ShareAccess' }
+        createdAt: { type: string, format: date-time }
+
+    ShareCreate:
+      type: object
+      required: [recipientId, access, key]
+      additionalProperties: false
+      properties:
+        recipientId: { $ref: '#/components/schemas/Uuid' }
+        access: { $ref: '#/components/schemas/ShareAccess' }
+        key:
+          $ref: '#/components/schemas/EncString'
+          description: The `itemKey` wrapped for the recipient, crypto-spec 7.8.2.
+
+    ItemType:
+      type: object
+      description: |
+        An item type definition, the format of the mockup's `schemas.js`. Unknown properties are not allowed, and a client
+        drops a definition that does not validate (crypto-spec 7.7).
+      required: [id, label, fields]
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/ItemTypeId' }
+        label: { type: string, minLength: 1, maxLength: 60 }
+        plural: { type: string, maxLength: 60 }
+        subtitle:
+          type: string
+          description: The `name` of the field shown under the item name in lists.
+        fields:
+          type: array
+          minItems: 1
+          maxItems: 40
+          items:
+            $ref: '#/components/schemas/ItemTypeField'
+
+    ItemTypeField:
+      type: object
+      required: [name, label]
+      additionalProperties: false
+      properties:
+        name: { type: string, pattern: '^[a-z][A-Za-z0-9_]{0,31}$' }
+        label: { type: string, minLength: 1, maxLength: 60 }
+        type:
+          type: string
+          enum: [text, textarea, url, email, date]
+          default: text
+        secret: { type: boolean, description: Hidden until shown. }
+        password: { type: boolean, description: "A secret that can be generated, with a weak warning." }
+        otp: { type: boolean, description: "Holds an authenticator setup key, and the app shows the current code." }
+        barcode: { type: boolean, description: Also drawn as a barcode. }
+        barcodeFormat: { type: boolean, description: Chooses how the barcode of the same type is drawn. }
+        primary: { type: boolean, description: What Enter copies. }
+        copy: { type: boolean }
+        open: { type: boolean, description: Offers to open the value. Only for `http` and `https` addresses. }
+        optional: { type: boolean }
+        expires: { type: boolean, description: "A date that counts down, with warnings." }
+        choices:
+          type: array
+          maxItems: 50
+          items: { type: string, maxLength: 60 }
+
+    Problem:
+      type: object
+      description: An RFC 9457 problem document.
+      required: [type, title, status, code]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code:
+          type: string
+          description: A stable machine readable code.
+          enum:
+            - invalid_credentials
+            - account_inactive
+            - client_disabled
+            - registration_closed
+            - validation_failed
+            - kdf_out_of_range
+            - unsupported_suite
+            - revision_conflict
+            - cursor_expired
+            - not_found
+            - forbidden
+            - already_exists
+            - too_large
+            - rate_limited
+            - precondition_required
+            - unauthorized
+            - conflict
+            - method_not_allowed
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string }
+              message: { type: string }
