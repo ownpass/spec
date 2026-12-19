@@ -2006,6 +2006,7 @@ components:
             - unauthorized
             - conflict
             - method_not_allowed
+            - internal_error
         errors:
           type: array
           items:
