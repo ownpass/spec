@@ -1,4 +1,4 @@
-// Generates crypto-v1.json, the test vectors for docs/crypto-spec.md.
+// Generates crypto-v1.json, the test vectors for crypto-spec.md.
 // Usage: node generate.mjs > crypto-v1.json
 // Every random value of the spec (salt, keys, nonces) is fixed here so the output is reproducible.
 import { argon2Sync, createCipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync } from 'node:crypto';

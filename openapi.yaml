@@ -5,7 +5,7 @@ info:
   summary: The API of a self-hosted, zero-knowledge OwnPass server.
   description: |
     This is the contract between the OwnPass server and its clients (web app, browser extensions, Android app). The
-    cryptography behind it is specified in `docs/crypto-spec.md`, which is normative: every field called a key, an
+    cryptography behind it is specified in `crypto-spec.md`, which is normative: every field called a key, an
     EncString or a KDF configuration here is defined there. The server never sees a master password, a decrypted item
     or a key that can decrypt one.
 

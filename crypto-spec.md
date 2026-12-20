@@ -625,7 +625,7 @@ These are deliberately not in v1, and none of them needs a format change when ad
 
 ## 14. Test vectors and verification
 
-`docs/test-vectors/crypto-v1.json` holds a complete worked example: input (password, salt, configuration, fixed keys
+`test-vectors/crypto-v1.json` holds a complete worked example: input (password, salt, configuration, fixed keys
 and nonces) and the expected `rootKey`, `authKey`, `kek`, the recovery keys, the displayed recovery key text, the
 four EncStrings, the padded size and the sharing example: the account key pair, its
 fingerprint, `encryptedPrivateKey`, the shared secret with a recipient, the `shareWrapKey` and the share `key`. Every implementation MUST reproduce `output`
@@ -642,7 +642,7 @@ exactly from `input`, and MUST decrypt every EncString.
   `json_decode` (including the padded payload), plus `sodium_crypto_scalarmult` for the key agreement of the sharing
   example, which is the stack of the API server.
 
-The Android and PHP implementations get a test that loads the same JSON file from `docs/test-vectors/`. Client
+The Android and PHP implementations get a test that loads the same JSON file from `test-vectors/`. Client
 parameter validation (5.1) has its own unit tests: every field just below and just above its range, and a missing
 field, must be refused before any derivation runs. A spec change means a new vector file (`crypto-v2.json`), never an
 edit of the old one.
