@@ -22,7 +22,7 @@ Goals:
   server cannot read it, forge a share from someone, or silently add itself as a recipient (7.8).
 - **Room to grow.** Attachments and algorithm changes must not need a data migration.
 
-Non-goals for v1: attachments, re-sharing by recipients, shared vaults or groups, hardware keys (WebAuthn PRF), a secret key as a second
+Non-goals for v1: attachments, re-sharing by recipients, shared vaults, hardware keys (WebAuthn PRF), a secret key as a second
 factor in the KDF, and cryptographic rollback protection beyond what section 7.5 describes. See section 13.
 
 ## 2. Notation
@@ -465,6 +465,30 @@ What remains: before a pin exists, or when it was never verified, a server can s
 is shared afterwards with that account, or show a recipient a forged item "from" the owner. It cannot read earlier
 data. Section 12 lists this, and a signed key directory (section 13) would improve it.
 
+### 7.9 Sharing groups
+
+A group is a client side rule on top of per item sharing (7.8). The server only sees ordinary records and shares.
+
+- A group is a record with the payload type `@group`. `name` is the group name and `fields.members` is a JSON string:
+  `[{"id": <accountId>, "access": "view" | "edit"}]`. The record's owner manages the group, is a member without being
+  listed, and can always edit. The owner shares the record with `view` access with every member. A client MUST NOT
+  show a `@group` record as an item.
+- An item's groups are chosen by its owner and stored in the payload key `sharing`, an EncString under
+  `HKDF(accountSecretKey, "ownpass/v1/owner-meta")` with AAD `ownpass/v1/group-meta:<ownerId>:<recordId>`. It holds
+  `{"groups": [<groupRecordId>], "auto": {<accountId>: {"direct": "view" | "edit" | null}}}`. `auto` lists the
+  recipients whose share is managed by a group, with the access they had on their own before. Only the owner can read
+  or write it. Others with `edit` access MUST keep the key as it is.
+- Each client manages the shares of its own items only: every other member of an item's groups gets a share at the
+  highest access of those groups and of their direct share. A recipient who is no longer wanted is revoked (7.8.5), or
+  returns to their direct access. Membership changes therefore reach a member's items when that member's client next
+  syncs.
+- A client MUST NOT give its items to a person that the owner of someone else's group added without its user agreeing.
+  Choosing a group for an item is agreement to everyone in it at that moment.
+- A client MUST NOT revoke because a group could not be read for now (a changed owner key, or a failed decryption).
+
+Limits: an `edit` recipient can delete the `sharing` key, which leaves the existing shares in place as direct shares.
+They can also put back an older value of it.
+
 ## 8. Client key handling
 
 - `accountSecretKey` (7.8.1) is held like `vaultKey`: in memory only, imported as a non-extractable `CryptoKey` where
@@ -608,8 +632,8 @@ These are deliberately not in v1, and none of them needs a format change when ad
 
 - **Account key rotation and a signed key directory.** v1 pins keys on first use (7.8.6). A transparency log or a
   directory of signed keys would remove the first-use weakness and allow rotating the account key pair.
-- **Groups and shared vaults.** Sharing is per record with individual accounts in v1. A group key, and sharing by
-  recipients, are later additions.
+- **Shared vaults.** Groups (7.9) share record by record. A group key, joint ownership, and sharing by recipients are
+  later additions.
 - **Attachments.** Each attachment gets its own random key, wrapped by the owning record's `itemKey`, in a chunked
   streaming format. The file name, size class and MIME type live inside the encrypted record, never as server
   metadata, and the attachment ciphertext is padded like records.
