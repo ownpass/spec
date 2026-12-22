@@ -71,6 +71,7 @@ const input = {
     accountSecretKey: hex(seq(0x80, 32)),
     recipient: { accountId: '0193a7c0-0000-7000-8000-000000000003', secretKey: hex(seq(0x90, 32)) },
     itemKey: hex(seq(0x40, 32)),
+    grantId: '0193a7c0-0000-7000-8000-000000000004',
     recoveryKey: hex(seq(0x60, 32)),
     nonces: {
         protectedVaultKey: hex(seq(0xa0, 12)),
@@ -79,6 +80,7 @@ const input = {
         itemData: hex(seq(0xd0, 12)),
         accountPrivateKey: hex(seq(0xe0, 12)),
         shareKey: hex(seq(0xf0, 12)),
+        emergencyKey: hex(seq(0x10, 12)),
     },
     payload: '{"v":1,"type":"login","name":"Example","fields":{"username":"alice","password":"hunter2","url":"https://example.com"}}',
 };
@@ -110,6 +112,10 @@ const sharedSecret = x25519Shared(accountSecret, recipientPublic);
 const shareInfo = `ownpass/v1/share:${input.accountId}:${input.recipient.accountId}:${input.itemId}:${hex(accountPublic)}:${hex(recipientPublic)}`;
 const shareWrapKey = hkdf(sharedSecret, shareInfo);
 
+// Emergency access wraps the vault key like a share, under its own labels. The recipient is the trusted contact.
+const emergencyInfo = `ownpass/v1/emergency:${input.accountId}:${input.recipient.accountId}:${input.grantId}:${hex(accountPublic)}:${hex(recipientPublic)}`;
+const emergencyWrapKey = hkdf(sharedSecret, emergencyInfo);
+
 const output = {
     rootKey: hex(rootKey),
     authKey: hex(authKey),
@@ -127,6 +133,8 @@ const output = {
     sharedSecret: hex(sharedSecret),
     shareWrapKey: hex(shareWrapKey),
     shareKey: encString(shareWrapKey, itemKey, `ownpass/v1/share-key:${input.accountId}:${input.recipient.accountId}:${input.itemId}`, nonce('shareKey')),
+    emergencyWrapKey: hex(emergencyWrapKey),
+    emergencyKey: encString(emergencyWrapKey, vaultKey, `ownpass/v1/emergency-key:${input.accountId}:${input.recipient.accountId}:${input.grantId}`, nonce('emergencyKey')),
     paddedPayloadBytes: pad(input.payload).length,
     recoveryKeyText: recoveryKeyText(recoveryKey),
 };

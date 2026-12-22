@@ -150,6 +150,15 @@ check('share is rejected for another recipient id', String(await rejects(() => d
 check('share is rejected for another record id', String(await rejects(() => decryptEncString(shareWrapKey, output.shareKey, `ownpass/v1/share-key:${input.accountId}:${input.recipient.accountId}:${strangerId}`))), 'true');
 check('a low-order (all-zero) public key is refused', String(await rejects(() => sharedSecretFor(input.recipient.secretKey, b64urlZero()))), 'true');
 
+// Emergency access: the contact opens the owner's vault key.
+const emergencyInfo = `ownpass/v1/emergency:${input.accountId}:${input.recipient.accountId}:${input.grantId}:${toHex(Buffer.from(output.accountPublicKey, 'base64url'))}:${toHex(Buffer.from(output.recipientPublicKey, 'base64url'))}`;
+const emergencyWrapKey = await hkdf(fromRecipient, emergencyInfo);
+check('emergencyWrapKey', toHex(emergencyWrapKey), output.emergencyWrapKey);
+const emergencyAad = `ownpass/v1/emergency-key:${input.accountId}:${input.recipient.accountId}:${input.grantId}`;
+check('contact unwraps the vault key from the grant', toHex(await decryptEncString(emergencyWrapKey, output.emergencyKey, emergencyAad)), input.vaultKey);
+check('grant is rejected under another grant id', String(await rejects(() => decryptEncString(emergencyWrapKey, output.emergencyKey, `ownpass/v1/emergency-key:${input.accountId}:${input.recipient.accountId}:${strangerId}`))), 'true');
+check('grant is rejected as a share', String(await rejects(() => decryptEncString(shareWrapKey, output.emergencyKey, emergencyAad))), 'true');
+
 function b64urlZero() {
     return Buffer.alloc(32).toString('base64url');
 }

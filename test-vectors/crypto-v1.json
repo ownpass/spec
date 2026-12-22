@@ -19,6 +19,7 @@
       "secretKey": "909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
     },
     "itemKey": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "grantId": "0193a7c0-0000-7000-8000-000000000004",
     "recoveryKey": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
     "nonces": {
       "protectedVaultKey": "a0a1a2a3a4a5a6a7a8a9aaab",
@@ -26,7 +27,8 @@
       "itemKey": "c0c1c2c3c4c5c6c7c8c9cacb",
       "itemData": "d0d1d2d3d4d5d6d7d8d9dadb",
       "accountPrivateKey": "e0e1e2e3e4e5e6e7e8e9eaeb",
-      "shareKey": "f0f1f2f3f4f5f6f7f8f9fafb"
+      "shareKey": "f0f1f2f3f4f5f6f7f8f9fafb",
+      "emergencyKey": "101112131415161718191a1b"
     },
     "payload": "{\"v\":1,\"type\":\"login\",\"name\":\"Example\",\"fields\":{\"username\":\"alice\",\"password\":\"hunter2\",\"url\":\"https://example.com\"}}"
   },
@@ -47,6 +49,8 @@
     "sharedSecret": "a06c9e135205d1bf095c27b9858046930dc6b707e19f69958b20719713a85b39",
     "shareWrapKey": "963d72888cb75f04804b64441f8187c2e2b2dbbb51b26cae5649100630db856d",
     "shareKey": "1.8PHy8_T19vf4-fr7.m1FNxAWQzaPX8xaecqN8t1SSshuuJ2RDJrCXwlZXtlI1w-RMiDwsgLbM_hIEOZsP",
+    "emergencyWrapKey": "dc6699c8f2c28252aa085b4fef24f92a314edd92a3fe2c9e7b7f51500c3e60b8",
+    "emergencyKey": "1.EBESExQVFhcYGRob.UAIhibbgW-rim_RBeKl1XUtANE-BvZAsQBBvrZq3jpvWoXojTHO85G3Wp-S6SmIf",
     "paddedPayloadBytes": 256,
     "recoveryKeyText": "MBQW-EY3E-MVTG-O2DJ-NJVW-Y3LO-N5YH-C4TT-OR2X-M53Y-PF5H-W7D5-PZ7U-3DI"
   }

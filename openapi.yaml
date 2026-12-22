@@ -46,6 +46,8 @@ tags:
     description: Encrypted items and sync.
   - name: Sharing
     description: Sharing a record with other accounts.
+  - name: Emergency access
+    description: A trusted contact who can read a vault after a waiting period (crypto-spec 7.10).
   - name: Item types
     description: Item type definitions, shared by every account on the server.
   - name: Directory
@@ -513,6 +515,19 @@ paths:
                   maxItems: 100000
                   items:
                     $ref: '#/components/schemas/RotatedRecord'
+                emergencyGrants:
+                  type: array
+                  description: |
+                    The new wrapped vault key of every emergency access grant of the account (crypto-spec 7.10.4). It
+                    must list exactly the grants that exist, else 409 `grants_mismatch`.
+                  maxItems: 5
+                  items:
+                    type: object
+                    required: [id, key]
+                    additionalProperties: false
+                    properties:
+                      id: { $ref: '#/components/schemas/Uuid' }
+                      key: { $ref: '#/components/schemas/EncString' }
       responses:
         '204':
           description: The keys were rotated and other sessions revoked.
@@ -762,6 +777,54 @@ paths:
                     $ref: '#/components/schemas/NextCursor'
         '401':
           $ref: '#/components/responses/Unauthorized'
+
+  /v1/icons:
+    post:
+      tags: [Server]
+      operationId: getIcon
+      summary: The icon of a website
+      description: |
+        The server asks the website itself over HTTPS for its icon, so no third party learns which sites are in a
+        vault. The server does learn the domain: a client sends only the host name, never the whole address, and only
+        when `ServerInfo.icons` is true. The answer is not tied to an account. It is a POST so that domains stay out of
+        access logs. Addresses that are not public are never asked.
+
+        Clients keep icons in memory only: stored icons would reveal the content of a vault.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [domain]
+              properties:
+                domain: { type: string, maxLength: 253, example: example.com }
+      responses:
+        '200':
+          description: The icon, or null when there is none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [icon]
+                properties:
+                  icon:
+                    type: [object, 'null']
+                    required: [type, data]
+                    properties:
+                      type:
+                        type: string
+                        enum: [image/png, image/x-icon, image/gif, image/jpeg, image/webp]
+                      data:
+                        type: string
+                        contentEncoding: base64
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/records:
     get:
@@ -1056,6 +1119,215 @@ paths:
           $ref: '#/components/responses/PreconditionFailed'
         '428':
           $ref: '#/components/responses/PreconditionRequired'
+
+  /v1/emergency-access:
+    get:
+      tags: [Emergency access]
+      operationId: listEmergencyAccess
+      summary: Grants given and received
+      description: |
+        Allowed while emergency access is off, so grants can still be removed.
+      responses:
+        '200':
+          description: The grants.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [granted, received]
+                properties:
+                  granted: { type: array, items: { $ref: '#/components/schemas/EmergencyGrant' } }
+                  received: { type: array, items: { $ref: '#/components/schemas/EmergencyGrant' } }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Emergency access]
+      operationId: createEmergencyGrant
+      summary: Name a trusted contact
+      description: |
+        Crypto-spec 7.10.1. At most 5, else 409 `conflict`. The same contact twice is 409 `already_exists`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentAuthKey, id, contactId, waitDays, key]
+              additionalProperties: false
+              properties:
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
+                id: { $ref: '#/components/schemas/Uuid' }
+                contactId: { $ref: '#/components/schemas/Uuid' }
+                waitDays: { type: integer, minimum: 1, maximum: 90 }
+                key: { $ref: '#/components/schemas/EncString' }
+      responses:
+        '201':
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyGrant'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/emergency-access/{grantId}:
+    patch:
+      tags: [Emergency access]
+      operationId: updateEmergencyGrant
+      summary: Change the waiting period
+      description: |
+        Owner only. 409 `conflict` while access is requested.
+      parameters:
+        - $ref: '#/components/parameters/GrantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentAuthKey, waitDays]
+              additionalProperties: false
+              properties:
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
+                waitDays: { type: integer, minimum: 1, maximum: 90 }
+      responses:
+        '200':
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyGrant'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Emergency access]
+      operationId: deleteEmergencyGrant
+      summary: Remove a grant
+      description: |
+        By the owner or the contact, in any state.
+      parameters:
+        - $ref: '#/components/parameters/GrantId'
+      responses:
+        '204':
+          description: Done.
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/emergency-access/{grantId}/request:
+    post:
+      tags: [Emergency access]
+      operationId: requestEmergencyAccess
+      summary: Start the waiting period
+      description: |
+        Contact only. 409 `conflict` when already requested, 503 `mail_unavailable` when the owner cannot be mailed.
+      parameters:
+        - $ref: '#/components/parameters/GrantId'
+      responses:
+        '200':
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyGrant'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/emergency-access/{grantId}/cancel:
+    post:
+      tags: [Emergency access]
+      operationId: cancelEmergencyRequest
+      summary: Withdraw a request
+      description: |
+        Contact only.
+      parameters:
+        - $ref: '#/components/parameters/GrantId'
+      responses:
+        '200':
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyGrant'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/emergency-access/{grantId}/refuse:
+    post:
+      tags: [Emergency access]
+      operationId: refuseEmergencyRequest
+      summary: Refuse a request
+      description: |
+        Owner only, also after the release.
+      parameters:
+        - $ref: '#/components/parameters/GrantId'
+      responses:
+        '200':
+          description: The grant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyGrant'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/emergency-access/{grantId}/vault:
+    get:
+      tags: [Emergency access]
+      operationId: readEmergencyVault
+      summary: Read the owner's vault
+      description: |
+        Contact only, after the release, else 403 `not_released`. Live records the owner owns, ordered by id.
+      parameters:
+        - $ref: '#/components/parameters/GrantId'
+        - name: after
+          in: query
+          description: The `next` of the previous page.
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: A page of the vault.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyVault'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /v1/item-types:
     get:
@@ -1434,6 +1706,12 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/Uuid'
+    GrantId:
+      name: grantId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
     DeviceId:
       name: deviceId
       in: path
@@ -1647,7 +1925,7 @@ components:
 
     ServerInfo:
       type: object
-      required: [name, version, apiVersion, setupRequired, registration, cryptoSuite, limits]
+      required: [name, version, apiVersion, setupRequired, registration, cryptoSuite, emergencyAccess, icons, limits]
       properties:
         name: { type: string }
         version: { type: string, description: The server software version. }
@@ -1659,6 +1937,12 @@ components:
           type: string
           enum: [invitation]
           description: Accounts are only created by invitation (or as the first account during setup).
+        icons:
+          type: boolean
+          description: Whether `POST /v1/icons` is available.
+        emergencyAccess:
+          type: boolean
+          description: Whether this server offers emergency access.
         cryptoSuite:
           type: integer
           const: 1
@@ -1928,6 +2212,55 @@ components:
           $ref: '#/components/schemas/EncString'
           description: The `itemKey` wrapped for the recipient, crypto-spec 7.8.2.
 
+    EmergencyPerson:
+      type: object
+      required: [id, name, email, publicKey]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        name: { type: string }
+        email: { type: string, format: email }
+        publicKey: { $ref: '#/components/schemas/Key32' }
+
+    EmergencyGrant:
+      type: object
+      required: [id, owner, contact, waitDays, status, requestedAt, availableAt, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/Uuid' }
+        owner: { $ref: '#/components/schemas/EmergencyPerson' }
+        contact: { $ref: '#/components/schemas/EmergencyPerson' }
+        waitDays: { type: integer, minimum: 1, maximum: 90 }
+        status: { type: string, enum: [ready, requested, released] }
+        requestedAt: { type: [string, 'null'], format: date-time }
+        availableAt: { type: [string, 'null'], format: date-time }
+        createdAt: { type: string, format: date-time }
+        key:
+          $ref: '#/components/schemas/EncString'
+          description: Only in the `granted` list, so the owner can check the contact's key at a rotation.
+
+    EmergencyVault:
+      type: object
+      required: [ownerId, ownerPublicKey, key, records, next]
+      properties:
+        ownerId: { $ref: '#/components/schemas/Uuid' }
+        ownerPublicKey: { $ref: '#/components/schemas/Key32' }
+        key:
+          $ref: '#/components/schemas/EncString'
+          description: The owner's vault key wrapped for the contact.
+        records:
+          type: array
+          items:
+            type: object
+            required: [id, revision, key, data, updatedAt]
+            properties:
+              id: { $ref: '#/components/schemas/Uuid' }
+              revision: { type: integer }
+              key: { $ref: '#/components/schemas/EncString' }
+              data: { $ref: '#/components/schemas/EncString' }
+              updatedAt: { type: string, format: date-time }
+        next:
+          type: [string, 'null']
+          description: Pass as `after` for the next page, null on the last.
+
     ItemType:
       type: object
       description: |
@@ -2006,6 +2339,10 @@ components:
             - unauthorized
             - conflict
             - method_not_allowed
+            - emergency_access_disabled
+            - not_released
+            - mail_unavailable
+            - grants_mismatch
             - internal_error
         errors:
           type: array

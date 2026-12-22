@@ -255,6 +255,7 @@ account and the record. A ciphertext therefore cannot be moved between accounts,
 | record `key` (owner) | `ownpass/v1/item-key:{accountId}:{recordId}` |
 | share `key` (recipient) | `ownpass/v1/share-key:{ownerId}:{recipientId}:{recordId}` |
 | record `data` | `ownpass/v1/item-data:{accountId}:{recordId}` |
+| emergency grant `key` | `ownpass/v1/emergency-key:{ownerId}:{contactId}:{grantId}` |
 
 For records, `accountId` in these strings is always the **owner's** id, also when a recipient reads or edits the
 record. Only the `share key` also names the recipient.
@@ -489,6 +490,70 @@ A group is a client side rule on top of per item sharing (7.8). The server only 
 Limits: an `edit` recipient can delete the `sharing` key, which leaves the existing shares in place as direct shares.
 They can also put back an older value of it.
 
+### 7.10 Emergency access
+
+An account owner names a **trusted contact**, another account on the same server. The contact can later ask for
+access. The owner is told by email and can refuse. If the owner does not refuse within the **waiting period**, the
+contact can read the records the owner owns, and nothing else: the access is read only, and it does not include records
+that others shared with the owner. It is meant for death and incapacity.
+
+#### 7.10.1 Granting
+
+The contact receives the owner's `vaultKey`, wrapped so that only the contact can open it. It follows sharing (7.8.2)
+with its own labels, so a wrapped key can never serve the other purpose. The owner, while unlocked:
+
+1. Fetches the contact's `publicKey`. The owner MUST compare its fingerprint out of band and confirm that it matches.
+   Trust on first use (7.8.6) is not enough here, because this key opens everything.
+2. Generates the grant id (a UUID) and computes `shared = X25519(ownerSecretKey, contactPublicKey)`, refusing an
+   all-zero result.
+3. `wrapKey = HKDF(ikm = shared, salt = empty, info = UTF8("ownpass/v1/emergency:" || ownerId || ":" || contactId ||
+   ":" || grantId || ":" || hex(ownerPublicKey) || ":" || hex(contactPublicKey)), L = 32)`.
+4. `grant.key = Enc(wrapKey, vaultKey, aad = "ownpass/v1/emergency-key:" || ownerId || ":" || contactId || ":" ||
+   grantId)`.
+5. Chooses the waiting period, a whole number of days from 1 to 90 (a client suggests 14), and sends the grant with
+   the password proof.
+
+An account has at most 5 contacts, and each acts alone.
+
+#### 7.10.2 Reading
+
+After the release, the server returns `grant.key`, the owner's `publicKey` and the owner's records. The contact checks
+the owner's pin (7.8.6), derives the same `wrapKey`, unwraps `vaultKey`, unwraps each record's `itemKey` and decrypts
+`data` with the **owner's** account id in the AAD. The client MUST keep the owner's `vaultKey` and the decrypted records
+in memory only, and drop them on lock. It MUST NOT offer to change them.
+
+The contact gets neither `encryptedPrivateKey`, so cannot act as the owner in sharing, nor `authKey`, so cannot sign in
+as the owner.
+
+#### 7.10.3 Waiting period
+
+The waiting period is **enforced by the server**, not by cryptography. A grant is `ready`, `requested` or `released`;
+released means requested, with the waiting period over by the server's clock. The owner can refuse a request and can
+remove a grant at any time. Removing it after a release stops the server from serving the data, but cannot take back
+what was read: the client advises a full rotation (section 9) and changing the passwords themselves.
+
+A server MUST NOT start a waiting period when it cannot hand the email to the owner to its mail server. It reminds the
+owner halfway through and one day before the release.
+
+A deactivated owner's contacts keep their grants and can still request access, so that closing the account of someone
+who died does not destroy what was meant for that case. The cost: a deactivated person who is alive cannot sign in to
+refuse. A deactivated contact can do nothing.
+
+A server can turn emergency access off (`EMERGENCY_ACCESS`, on by default). Grants are then kept, but cannot be
+created, requested or read. Removing them still works.
+
+#### 7.10.4 Effect on other operations
+
+Changing the password (5.5) and recovery (5.6) leave `vaultKey` as it is, so grants stay valid. A vault key rotation
+(section 9) MUST wrap every grant again in the same request. Before it does, the client MUST check each contact's
+`publicKey` as the server offers it now: the existing `grant.key` must open with the `wrapKey` made from that key, and
+give the old `vaultKey`. Only the key the owner verified when granting passes this, so it works on a device that has
+no pin for the contact. When it fails, the client MUST NOT rotate until the owner removes that grant.
+
+A client SHOULD tell the owner that what is needed within days, such as funeral wishes, belongs in a sharing group
+(7.9): the waiting period may end too late for that. The contact SHOULD keep an encrypted backup (section 10), since
+the server may not outlive its owner.
+
 ## 8. Client key handling
 
 - `accountSecretKey` (7.8.1) is held like `vaultKey`: in memory only, imported as a non-extractable `CryptoKey` where
@@ -532,7 +597,8 @@ Rotating the `vaultKey` (after a suspected leak of a `vaultKey` or a device, or 
 2. For every record it **owns** it unwraps `itemKey` with the old `vaultKey` and wraps it again with `vaultKey'`
    (`key` field only; `data` is untouched). It does the same for `encryptedPrivateKey`. Shares the account has
    received are wrapped with its key pair, not with `vaultKey`, and do not change.
-3. It builds `protectedVaultKey'` (under `kek`) and `recoveryProtectedVaultKey'` (under `recoveryKek`).
+3. It builds `protectedVaultKey'` (under `kek`) and `recoveryProtectedVaultKey'` (under `recoveryKek`), and wraps
+   `vaultKey'` again for every emergency access grant (7.10.4).
 4. It uploads everything in **one atomic request** that carries the expected `revision` of every record. If any
    record changed in the meantime the server rejects the whole request and the client repeats steps 2 to 4.
 5. The server invalidates all other sessions.
@@ -611,7 +677,9 @@ What a compromise of the server allows:
 | Read a shared item | No | Only after substituting a public key before the sender has a pin for it (7.8.6) |
 | Forge a share or an item "from" someone | No | Only to a recipient who has not pinned or verified the sender's key (7.8.6) |
 | Let a `view` recipient edit | No | Yes, access levels are server enforced (7.8.4) |
-| See who shares with whom | Yes | Yes |
+| See who shares with whom, and who trusts whom for emergency access | Yes | Yes |
+| Release emergency access early, or ignore a refusal | No | Yes, but only the contact can decrypt (7.10) |
+| Read the vault through emergency access without waiting | No | Only together with the contact |
 | Serve a modified web client | No | Yes, defeats everything. See section 11 |
 | Learn the recovery key | No (only `recoveryAuthKey`'s hash) | No |
 
@@ -627,6 +695,8 @@ Attacks and what stops them:
 | Rollback or hidden deletes | Partial detection only (7.5) |
 | Modified JavaScript from the server | Trusted clients, signed and reproducible releases, separate frontend (11). Not solved for the web app. |
 | Malware or XSS on an unlocked device | Out of scope. Auto-lock (8.1) and non-extractable keys narrow the window. |
+| Stolen contact account requests emergency access | The owner is told by email and can refuse within the waiting period (7.10) |
+| Server restored from an old backup | Not prevented: a removed grant can return, and an old request can count as released |
 | Lost master password and recovery key | Data is unrecoverable by design. |
 
 ## 13. Deferred and open
