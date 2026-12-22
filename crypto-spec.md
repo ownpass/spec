@@ -501,6 +501,8 @@ They can also put back an older value of it.
 - The Android app MAY store a copy of `vaultKey`, wrapped by a key in the Android Keystore that requires biometric
   authentication, to allow biometric unlock. This key never leaves the Keystore and the wrapped copy never goes to the
   server.
+- The command line client keeps an unlocked vault only in a background process, reachable through a socket that only
+  its user can open. It MUST NOT write `vaultKey`, `kek`, `rootKey`, the password or a session token to disk.
 - The clipboard SHOULD be cleared 30 seconds after a secret was copied.
 - A client MUST drop references to, and where the platform allows zero, the buffers that held the password,
   `rootKey`, `kek` and `authKey` as soon as they are no longer needed. Decrypted records exist only while unlocked.
@@ -517,6 +519,7 @@ discards all key material and asks for the password (or the biometric on Android
 | Web app | 15 minutes without interaction | tab closed, explicit lock or sign out |
 | Browser extension | 15 minutes without interaction | browser closes, explicit lock |
 | Android app | 1 minute in the background | screen off, explicit lock |
+| Command line client | 15 minutes without a command | log out of the operating system, explicit lock or log out |
 
 Users can shorten these. "Never" is not offered in v1. A client MUST lock immediately on sign out and when the
 password is changed on another device (the session is invalidated, 5.5).
