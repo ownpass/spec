@@ -565,7 +565,8 @@ the server may not outlive its owner.
   `storage.session`, holding the unlocked state there is acceptable; it is cleared when the browser closes.
 - The Android app MAY store a copy of `vaultKey`, wrapped by a key in the Android Keystore that requires biometric
   authentication, to allow biometric unlock. This key never leaves the Keystore and the wrapped copy never goes to the
-  server.
+  server. When the person turns it on, the key MAY accept the screen lock of the phone (pattern, PIN or password) as
+  well. That MUST be off by default, and the app MUST say that anyone who knows the screen lock can open the vault.
 - The command line client keeps an unlocked vault only in a background process, reachable through a socket that only
   its user can open. It MUST NOT write `vaultKey`, `kek`, `rootKey`, the password or a session token to disk.
 - The clipboard SHOULD be cleared 30 seconds after a secret was copied.
@@ -577,7 +578,7 @@ the server may not outlive its owner.
 ### 8.1 How long a vault stays unlocked
 
 Unlocked is distinct from signed in: the server session may outlive the unlocked vault. After an auto-lock the client
-discards all key material and asks for the password (or the biometric on Android).
+discards all key material and asks for the password (or the biometric or screen lock on Android).
 
 | Client | Default auto-lock | Also locks when |
 |---|---|---|
