@@ -438,6 +438,67 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /v1/account/folders:
+    get:
+      tags: [Account]
+      operationId: getFolders
+      summary: The folder document
+      description: |
+        Crypto-spec 7.11. One encrypted document per account. Without one, `data` is null and `revision` is 0.
+      responses:
+        '200':
+          description: The document.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, revision]
+                properties:
+                  data: { type: [string, 'null'] }
+                  revision: { type: integer, minimum: 0 }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Account]
+      operationId: replaceFolders
+      summary: Replace the folder document
+      description: |
+        `expectedRevision` is the revision the change is based on, 0 when there is no document yet. When it is not the
+        current one the answer is 412, and the client reads the document again and repeats its change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [data, expectedRevision]
+              additionalProperties: false
+              properties:
+                data: { type: string, maxLength: 524288, description: An EncString. }
+                expectedRevision: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: The document was stored.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision]
+                properties:
+                  revision: { type: integer, minimum: 1 }
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          description: The document is too large (`too_large`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
   /v1/account/password:
     put:
       tags: [Account]

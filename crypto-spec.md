@@ -256,6 +256,7 @@ account and the record. A ciphertext therefore cannot be moved between accounts,
 | share `key` (recipient) | `ownpass/v1/share-key:{ownerId}:{recipientId}:{recordId}` |
 | record `data` | `ownpass/v1/item-data:{accountId}:{recordId}` |
 | emergency grant `key` | `ownpass/v1/emergency-key:{ownerId}:{contactId}:{grantId}` |
+| folder document (7.11) | `ownpass/v1/folders:{accountId}` |
 
 For records, `accountId` in these strings is always the **owner's** id, also when a recipient reads or edits the
 record. Only the `share key` also names the recipient.
@@ -316,7 +317,8 @@ Items are stored as **records**. For each record the server stores and returns:
 - `type` is the id of an item type (7.7). It is inside the ciphertext, so the server never learns which type any
   item uses.
 - `fields` maps field names of that type to strings. A field the type does not know is kept, not dropped.
-- Further keys (folders, tags, favourite flag) are added later as optional keys without a version bump.
+- Further keys (tags, favourite flag) are added later as optional keys without a version bump. Folders are not stored
+  in the payload, see 7.11.
 
 **Padding.** The plaintext that is encrypted is the UTF-8 JSON followed by spaces (0x20) up to the next multiple of
 256 bytes. Trailing whitespace is valid JSON, so a reader needs no special handling. This hides the exact size of a
@@ -554,6 +556,36 @@ A client SHOULD tell the owner that what is needed within days, such as funeral 
 (7.9): the waiting period may end too late for that. The contact SHOULD keep an encrypted backup (section 10), since
 the server may not outlive its owner.
 
+### 7.11 Folders
+
+Folders are how one account arranges the records it can see. They are not part of a record, so a person can file a
+record that others shared with them, also with `view` access, and nobody else learns where they keep it.
+
+An account has at most one **folder document**:
+
+```json
+{
+  "v": 1,
+  "folders": [{ "id": "<uuid>", "name": "Work", "parent": null }, { "id": "<uuid>", "name": "Servers", "parent": "<uuid>" }],
+  "items": { "<recordId>": "<folderId>" }
+}
+```
+
+- A folder with `parent` null is at the top. A record that is not in `items` is in no folder (the root).
+- It is stored as `Enc(folderKey, padded document, aad = "ownpass/v1/folders:" || accountId)`, padded as in 7.2, with
+  `folderKey = HKDF(accountSecretKey, "ownpass/v1/folders")`. The key comes from the account key and not from
+  `vaultKey`, so a vault key rotation (section 9) leaves the document as it is.
+- The server numbers the document with a `revision`. A write names the revision it is based on. When the server refuses
+  it, the client reads the document again and makes its change once more on top of it, so no change of another device
+  is lost.
+- A client MUST preserve unknown keys, of the document and of a folder. It MUST cope with a `parent` that does not
+  exist or leads in a circle (show the folder at the top) and with a placement in a folder that does not exist (show the
+  record in the root).
+- Deleting a folder moves its folders and records to its parent. It never deletes a record.
+- Folders are not covered by emergency access (7.10): the contact gets the records without them.
+- Rollback: the server can return an older document (7.5). A client MUST ignore a revision lower than one it saw while
+  unlocked.
+
 ## 8. Client key handling
 
 - `accountSecretKey` (7.8.1) is held like `vaultKey`: in memory only, imported as a non-extractable `CryptoKey` where
@@ -661,6 +693,7 @@ What the server (or an attacker with its database, backups or logs) learns:
 - email addresses and names, KDF configuration and salts, account creation time, device information and IP addresses;
 - the number of records, their ids, timestamps, revisions, the size bucket of `key` and `data`, and the sync access
   pattern;
+- whether an account uses folders, and the size bucket and revision of its folder document (7.11), not the folders;
 - the **sharing graph**: which account shares which record with which account, and the access level. Public keys and
   their fingerprints.
 
