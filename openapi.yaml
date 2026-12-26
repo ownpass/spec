@@ -389,7 +389,9 @@ paths:
       tags: [Account]
       operationId: updateAccount
       summary: Change the name or email address
-      description: The email address is the login name. Changing it does not change any key or salt.
+      description: |
+        The email address is the login name. Changing it does not change any key or salt. It takes `currentAuthKey`, and
+        the old address is mailed.
       requestBody:
         required: true
         content:
@@ -401,6 +403,8 @@ paths:
               properties:
                 name: { type: string, minLength: 1, maxLength: 100 }
                 email: { type: string, format: email }
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
+                websiteIcons: { type: boolean }
       responses:
         '200':
           description: The updated account.
@@ -545,7 +549,18 @@ paths:
       summary: Start setting up a second login factor
       description: |
         Creates a pending TOTP secret. This protects *login* only. It is stored on the server so the server can check
-        codes, and it has nothing to do with the vault or with one-time-code items.
+        codes, and it has nothing to do with the vault or with one-time-code items. It takes the password, so that a
+        stolen session cannot add an authenticator and lock the owner out.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentAuthKey]
+              additionalProperties: false
+              properties:
+                currentAuthKey: { $ref: '#/components/schemas/Key32' }
       responses:
         '200':
           description: The secret to show as a QR code or key.
@@ -2038,7 +2053,7 @@ components:
 
     Account:
       type: object
-      required: [id, name, email, role, status, mfaEnabled, publicKey, createdAt]
+      required: [id, name, email, role, status, mfaEnabled, websiteIcons, publicKey, createdAt]
       properties:
         id: { $ref: '#/components/schemas/Uuid' }
         name: { type: string }
@@ -2046,6 +2061,7 @@ components:
         role: { $ref: '#/components/schemas/Role' }
         status: { $ref: '#/components/schemas/AccountStatus' }
         mfaEnabled: { type: boolean }
+        websiteIcons: { type: boolean, description: "False when the account turned website icons off: clients then ask for none." }
         publicKey: { $ref: '#/components/schemas/Key32' }
         createdAt: { type: string, format: date-time }
 

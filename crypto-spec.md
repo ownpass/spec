@@ -642,13 +642,16 @@ This cannot be fully solved for a web app; v1 reduces and documents it.
   documentation says so.
 - **The frontend is a separate artefact from the API.** It has its own image and release, is published independently,
   and a self-hosting user can build, pin and serve it from a different host than the API.
-- **Reproducible builds.** Releases of the web app, the extensions and the shared packages build reproducibly and
-  publish the SHA-256 of every file. Release artefacts and container images are signed (for example with Sigstore
-  cosign or minisign) and the signatures are checked in CI.
-- **A strict CSP** (`default-src 'none'` with only what is needed, no inline script, no `eval`, `frame-ancestors
-  'none'`), no third-party scripts, and pinned and audited dependencies with a lockfile and integrity hashes.
-- **Display the build hash** of the running web app in its interface, so that a user can compare it to the published
-  one.
+- **Traceable releases.** Release files (command line client, browser extensions, GNOME extension, APK) and the
+  server and web app images carry a signed build provenance attestation from GitHub Actions, which anyone can check with
+  `gh attestation verify`. Downloadable files also come with a SHA-256 checksum. An attestation shows which commit and
+  workflow produced a file, not that the code is safe.
+- **A strict CSP** on the web app as it is shipped: `default-src 'none'` with only what is needed, no inline script and
+  no `eval` (`'wasm-unsafe-eval'` for libsodium, and inline style attributes are allowed), `frame-ancestors 'none'`, no
+  third-party scripts. A server that serves the app in another way has to send these headers itself.
+- **Locked dependencies**, with integrity hashes in a lockfile.
+- **Not there yet:** reproducible builds have not been verified, the web app shows its version but not a hash of what is
+  running, and dependencies have not been audited.
 - A dedicated desktop client is a possible later addition.
 
 ## 12. Threat model
@@ -665,6 +668,11 @@ What it knows by design: the item type definitions of the server (7.7), which it
 
 What it cannot learn: record contents, names, URLs, which item type any record uses, field values, the master
 password, `kek`, `vaultKey` or any `itemKey`.
+
+**Exception: website icons.** When a server offers icons (on by default; `ICONS=off` turns it off for the server, and `websiteIcons` for an account,
+which a malicious server can ignore or switch back on), clients send it the
+domain of each login's website, so it learns which sites are in a vault. It does not store them per account, but a
+malicious server can.
 
 What a compromise of the server allows:
 
@@ -694,7 +702,7 @@ Attacks and what stops them:
 | Account enumeration through `prelogin` | Deterministic fake configuration, same shape and timing (5.3) |
 | Server supplies a malicious item type definition | Clients validate it strictly and cannot be made to show a built-in secret field in the clear (7.7) |
 | Rollback or hidden deletes | Partial detection only (7.5) |
-| Modified JavaScript from the server | Trusted clients, signed and reproducible releases, separate frontend (11). Not solved for the web app. |
+| Modified JavaScript from the server | Trusted clients, traceable releases, separate frontend (11). Not solved for the web app. |
 | Malware or XSS on an unlocked device | Out of scope. Auto-lock (8.1) and non-extractable keys narrow the window. |
 | Stolen contact account requests emergency access | The owner is told by email and can refuse within the waiting period (7.10) |
 | Server restored from an old backup | Not prevented: a removed grant can return, and an old request can count as released |
